@@ -1,0 +1,302 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>SQL Data Quality Profiler</title>
+    <link rel="stylesheet" href="/static/style.css" />
+  </head>
+  <body>
+    <div class="app-shell">
+      <header class="topbar">
+        <div>
+          <h1>SQL Data Quality Profiler</h1>
+          <p id="connection-status">Checking SQL Server connection...</p>
+        </div>
+        <a id="export-link" class="button muted disabled" href="/api/export" aria-disabled="true">Export XLSX</a>
+      </header>
+
+      <main class="layout">
+        <section class="panel source-panel">
+          <div class="panel-header">
+            <h2>Schema Source</h2>
+            <span id="schema-count">No schema loaded</span>
+          </div>
+
+          <form id="upload-form" enctype="multipart/form-data">
+            <label for="schema-file">SQL file or diagram</label>
+            <input id="schema-file" type="file" name="file" accept=".sql,.txt,.json,.png,.jpg,.jpeg,.webp,.bmp" />
+            <button type="submit">Load File</button>
+          </form>
+
+          <div class="database-row">
+            <label for="database-select">Database</label>
+            <select id="database-select"></select>
+            <button id="discover-btn" class="secondary" type="button">Discover</button>
+          </div>
+
+          <div id="upload-status" class="status">Ready</div>
+          <div id="table-list" class="table-list"></div>
+        </section>
+
+        <section class="panel run-panel">
+          <div class="panel-header">
+            <h2>Execution</h2>
+            <span id="run-state">Idle</span>
+          </div>
+
+          <form id="profile-form">
+            <label for="message">Profiling focus</label>
+            <textarea id="message" rows="4">Run a full data quality profile for completeness, validity, uniqueness, consistency, referential integrity, schema conformance, temporal consistency, cross-table reconciliation, and business rule conformance.</textarea>
+            <button id="run-profile-btn" type="submit">Run Full Profile</button>
+          </form>
+
+          <div id="ai-note" class="note"></div>
+          <div id="warning-box" class="warning hidden"></div>
+        </section>
+      </main>
+
+      <section class="dashboard" id="dashboard">
+        <div class="score-panel">
+          <span>Overall Score</span>
+          <strong id="overall-score">--</strong>
+        </div>
+        <div class="summary-grid">
+          <div><span>Total</span><strong id="total-checks">0</strong></div>
+          <div><span>Passed</span><strong id="passed-checks">0</strong></div>
+          <div><span>Failed</span><strong id="failed-checks">0</strong></div>
+          <div><span>Warnings</span><strong id="warning-checks">0</strong></div>
+        </div>
+      </section>
+
+      <section class="metrics" id="metrics"></section>
+
+      <section class="results-grid">
+        <div class="panel">
+          <div class="panel-header">
+            <h2>Issues</h2>
+            <span id="issue-count">0 found</span>
+          </div>
+          <div class="table-wrap">
+            <table>
+              <thead>
+                <tr>
+                  <th>Table</th>
+                  <th>Question</th>
+                  <th>Severity</th>
+                  <th>Rows</th>
+                  <th>Recommendation</th>
+                </tr>
+              </thead>
+              <tbody id="issues-body">
+                <tr><td colspan="5">No profiling run yet.</td></tr>
+              </tbody>
+            </table>
+          </div>
+        </div>
+
+        <div class="panel">
+          <div class="panel-header">
+            <h2>JSON Report</h2>
+            <span id="report-database">--</span>
+          </div>
+          <pre id="json-report">{}</pre>
+        </div>
+      </section>
+
+      <section class="panel checks-panel">
+        <div class="panel-header">
+          <h2>Executed Checks</h2>
+          <span id="check-count">0 checks</span>
+        </div>
+        <div id="checks-list" class="checks-list"></div>
+      </section>
+    </div>
+
+    <script>
+      const uploadForm = document.getElementById('upload-form');
+      const profileForm = document.getElementById('profile-form');
+      const uploadStatus = document.getElementById('upload-status');
+      const discoverBtn = document.getElementById('discover-btn');
+      const databaseSelect = document.getElementById('database-select');
+      const connectionStatus = document.getElementById('connection-status');
+      const schemaCount = document.getElementById('schema-count');
+      const tableList = document.getElementById('table-list');
+      const runState = document.getElementById('run-state');
+      const aiNote = document.getElementById('ai-note');
+      const warningBox = document.getElementById('warning-box');
+      const exportLink = document.getElementById('export-link');
+
+      function escapeHtml(value) {
+        return String(value ?? '')
+          .replaceAll('&', '&amp;')
+          .replaceAll('<', '&lt;')
+          .replaceAll('>', '&gt;')
+          .replaceAll('"', '&quot;')
+          .replaceAll("'", '&#039;');
+      }
+
+      async function fetchJson(url, options = {}) {
+        const response = await fetch(url, options);
+        const data = await response.json();
+        if (!response.ok || data.ok === false) {
+          throw new Error(data.error || 'Request failed.');
+        }
+        return data;
+      }
+
+      async function loadDatabases() {
+        try {
+          const result = await fetchJson('/api/databases');
+          databaseSelect.innerHTML = '';
+          result.databases.forEach((db) => {
+            const option = document.createElement('option');
+            option.value = db;
+            option.textContent = db;
+            databaseSelect.appendChild(option);
+          });
+          connectionStatus.textContent = result.databases.length
+            ? `${result.databases.length} databases available`
+            : 'No databases returned';
+          uploadStatus.textContent = result.databases.length ? 'Select a database or load a file.' : 'Load a SQL file or schema diagram.';
+        } catch (error) {
+          connectionStatus.textContent = 'SQL Server connection unavailable';
+          uploadStatus.textContent = error.message;
+        }
+      }
+
+      function renderSchema(result) {
+        const tables = result.tables || [];
+        schemaCount.textContent = `${tables.length} tables, ${(result.relationships || []).length} relationships`;
+        tableList.innerHTML = tables.slice(0, 80).map((table) => `<span>${escapeHtml(table)}</span>`).join('');
+        if (result.database && databaseSelect.options.length) {
+          const match = Array.from(databaseSelect.options).find((option) => option.value === result.database);
+          if (match) databaseSelect.value = result.database;
+        }
+      }
+
+      async function discoverFromDatabase() {
+        const database = databaseSelect.value;
+        if (!database) return;
+        uploadStatus.textContent = `Discovering ${database}...`;
+        discoverBtn.disabled = true;
+        try {
+          const result = await fetchJson('/api/discover', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ database })
+          });
+          uploadStatus.textContent = result.message;
+          renderSchema(result);
+        } catch (error) {
+          uploadStatus.textContent = error.message;
+        } finally {
+          discoverBtn.disabled = false;
+        }
+      }
+
+      uploadForm.addEventListener('submit', async (event) => {
+        event.preventDefault();
+        const formData = new FormData(uploadForm);
+        uploadStatus.textContent = 'Loading file...';
+        try {
+          const result = await fetchJson('/api/upload', { method: 'POST', body: formData });
+          uploadStatus.textContent = result.message;
+          renderSchema(result);
+        } catch (error) {
+          uploadStatus.textContent = error.message;
+        }
+      });
+
+      discoverBtn.addEventListener('click', discoverFromDatabase);
+
+      profileForm.addEventListener('submit', async (event) => {
+        event.preventDefault();
+        const database = databaseSelect.value;
+        const message = document.getElementById('message').value.trim();
+        runState.textContent = 'Running';
+        warningBox.classList.add('hidden');
+        document.getElementById('run-profile-btn').disabled = true;
+        try {
+          const result = await fetchJson('/api/profile', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ database, message })
+          });
+          runState.textContent = 'Complete';
+          aiNote.textContent = result.reply || '';
+          if (result.gemini_error) {
+            warningBox.textContent = `Gemini note: ${result.gemini_error}`;
+            warningBox.classList.remove('hidden');
+          }
+          renderReport(result.report);
+          exportLink.classList.remove('disabled');
+          exportLink.removeAttribute('aria-disabled');
+        } catch (error) {
+          runState.textContent = 'Failed';
+          warningBox.textContent = error.message;
+          warningBox.classList.remove('hidden');
+        } finally {
+          document.getElementById('run-profile-btn').disabled = false;
+        }
+      });
+
+      function renderReport(report) {
+        document.getElementById('overall-score').textContent = `${report.overall_score}`;
+        document.getElementById('total-checks').textContent = report.summary.total_checks;
+        document.getElementById('passed-checks').textContent = report.summary.passed;
+        document.getElementById('failed-checks').textContent = report.summary.failed;
+        document.getElementById('warning-checks').textContent = report.summary.warnings;
+        document.getElementById('report-database').textContent = report.database;
+        document.getElementById('json-report').textContent = JSON.stringify({
+          database: report.database,
+          generated_at: report.generated_at,
+          overall_score: report.overall_score,
+          summary: report.summary,
+          metrics: report.metrics,
+          issues: report.issues
+        }, null, 2);
+
+        const metrics = document.getElementById('metrics');
+        metrics.innerHTML = Object.entries(report.metrics).map(([name, score]) => `
+          <div class="metric">
+            <div><span>${escapeHtml(name)}</span><strong>${score}</strong></div>
+            <progress max="100" value="${score}"></progress>
+          </div>
+        `).join('');
+
+        const issuesBody = document.getElementById('issues-body');
+        document.getElementById('issue-count').textContent = `${report.issues.length} found`;
+        if (!report.issues.length) {
+          issuesBody.innerHTML = '<tr><td colspan="5">No failed checks returned rows.</td></tr>';
+        } else {
+          issuesBody.innerHTML = report.issues.map((issue) => `
+            <tr>
+              <td>${escapeHtml(issue.table)}</td>
+              <td>${escapeHtml(issue.question)}</td>
+              <td><span class="pill ${escapeHtml(issue.severity).toLowerCase()}">${escapeHtml(issue.severity)}</span></td>
+              <td>${escapeHtml(issue.rows_returned)}</td>
+              <td>${escapeHtml(issue.recommendation || issue.error || '')}</td>
+            </tr>
+          `).join('');
+        }
+
+        const checksList = document.getElementById('checks-list');
+        document.getElementById('check-count').textContent = `${report.checks.length} checks`;
+        checksList.innerHTML = report.checks.map((check) => `
+          <details>
+            <summary>
+              <span class="status-dot ${escapeHtml(check.status)}"></span>
+              <span>${escapeHtml(check.table)}</span>
+              <strong>${escapeHtml(check.question)}</strong>
+              <em>${escapeHtml(check.rows_returned)} rows</em>
+            </summary>
+            <pre>${escapeHtml(check.sql)}</pre>
+          </details>
+        `).join('');
+      }
+
+      window.addEventListener('DOMContentLoaded', loadDatabases);
+    </script>
+  </body>
+</html>
